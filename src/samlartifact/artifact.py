@@ -1,20 +1,25 @@
 """SAML 2.0 artifact resolution and assertion acceptance checks.
 
-An artifact is a 44 byte value: a two byte type code, a twenty byte source id
-and a twenty byte message handle. The service provider resolves the artifact,
-matches it against the response it received, then validates the bearer
-assertion carried inside that response.
+An artifact is a 44 byte value: a two byte type code, a two byte endpoint
+index, a twenty byte source id and a twenty byte message handle. The service
+provider resolves the artifact, matches it against the response it received,
+then validates the bearer assertion carried inside that response.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import re
 from collections.abc import Mapping, Sequence
 
 TYPE_CODE = 0x0004
 STATUS_SUCCESS = "urn:oasis:names:tc:SAML:2.0:status:Success"
 CONFIRMATION_BEARER = "urn:oasis:names:tc:SAML:2.0:cm:bearer"
+
+ARTIFACT_LENGTH = 44
+# Unpadded base64url text: only URL-safe base64 characters, no "=" padding.
+_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _fail(reason):
@@ -25,19 +30,23 @@ def parse_artifact(value):
     """Decode a SAML artifact into its type, source id and message handle."""
     if isinstance(value, str):
         text = value.strip()
-        if not text:
-            raise ValueError("artifact must not be empty")
+        if not text or not _BASE64URL_RE.match(text):
+            raise ValueError("artifact is not unpadded base64url")
         padding = "=" * (-len(text) % 4)
         try:
             raw = base64.urlsafe_b64decode(text + padding)
         except (ValueError, binascii.Error) as exc:
             raise ValueError("artifact is not base64url") from exc
+        # The decoded length must be exactly 44 bytes; a longer or shorter
+        # artifact is malformed.
+        if len(raw) != ARTIFACT_LENGTH:
+            raise ValueError("artifact must be 44 bytes")
     elif isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
+        if len(raw) != ARTIFACT_LENGTH:
+            raise ValueError("artifact must be 44 bytes")
     else:
         raise ValueError("artifact must be text or bytes")
-    if len(raw) < 42:
-        raise ValueError("artifact must be 44 bytes")
     type_code = int.from_bytes(raw[:2], "big")
     endpoint_index = int.from_bytes(raw[2:4], "big")
     return {
@@ -78,10 +87,11 @@ def verify_response(response, policy):
     if not isinstance(seen, set):
         raise ValueError("policy must carry a seen_ids set")
 
-    if not str(response.get("status", "")).startswith(
-        "urn:oasis:names:tc:SAML:2.0:status:"
-    ):
+    if response.get("status") != STATUS_SUCCESS:
         return _fail("status")
+    if response.get("destination") != destination:
+        return _fail("destination")
+
     assertion = response.get("assertion")
     if not isinstance(assertion, Mapping):
         return _fail("assertion")
@@ -90,7 +100,9 @@ def verify_response(response, policy):
         return _fail("assertion")
     if assertion_id in seen:
         return _fail("replay")
-    seen.add(assertion_id)
+
+    if assertion.get("recipient") != recipient:
+        return _fail("recipient")
 
     not_before = assertion.get("not_before")
     not_on_or_after = assertion.get("not_on_or_after")
@@ -103,8 +115,11 @@ def verify_response(response, policy):
         raise ValueError("assertion must carry integer validity bounds")
     if now < not_before:
         return _fail("not-yet-valid")
-    if now > not_on_or_after:
+    if now >= not_on_or_after:
         return _fail("expired")
+
+    if assertion.get("confirmation_method") != CONFIRMATION_BEARER:
+        return _fail("confirmation")
 
     subject = assertion.get("subject")
     if not isinstance(subject, str) or not subject:
@@ -122,6 +137,9 @@ def verify_response(response, policy):
     if not isinstance(value, str) or not value:
         return _fail("signature")
 
+    # Every check passed: only now does the assertion consume its id, so a
+    # rejected assertion can never occupy the replay set.
+    seen.add(assertion_id)
     return {"ok": True, "reason": None, "subject": subject}
 
 
@@ -136,8 +154,12 @@ def accept_assertion(artifact, response, policy):
         parsed = parse_artifact(artifact)
     except ValueError:
         return _fail("malformed")
-    if parsed["endpoint_index"] != policy.get("endpoint_index", 0):
-        return _fail("endpoint")
-    if parsed["source_id"][:8] not in [item[:8] for item in sources]:
+    if parsed["type"] != TYPE_CODE:
+        return _fail("type")
+    # The source id must match a registered source on its full hex string;
+    # a prefix match is not enough.
+    if parsed["source_id"] not in sources:
         return _fail("source")
+    if response.get("in_response_to") != parsed["message_handle"]:
+        return _fail("in-response-to")
     return verify_response(response, policy)
